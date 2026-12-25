@@ -890,6 +890,52 @@ mod tests {
     }
 
     #[test]
+    fn test_export_error_message_with_nul_byte() {
+        // Readers can echo raw input in their errors, so a message may contain a NUL byte.
+        // The exported stream must still report the error instead of panicking.
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let iter = Box::new(std::iter::once(Err(ArrowError::ParseError(
+            "invalid value 'a\0b'".to_string(),
+        ))));
+        let reader = Box::new(TestRecordBatchReader::new(schema, iter));
+        let mut stream = FFI_ArrowArrayStream::new(reader);
+
+        let mut ffi_array = FFI_ArrowArray::empty();
+        let ret_code = unsafe { get_next(&raw mut stream, &raw mut ffi_array) };
+        assert_eq!(ret_code, EINVAL);
+
+        let message = unsafe { CStr::from_ptr(get_last_error(&raw mut stream)) };
+        assert_eq!(
+            message.to_str().unwrap(),
+            "Parser error: invalid value 'a\\0b'"
+        );
+    }
+
+    #[test]
+    fn test_import_array_stream_without_get_next_callback() {
+        // The C Stream Interface requires get_next for an unreleased stream.
+        let stream = unsafe {
+            FFI_ArrowArrayStream::new_unchecked(
+                Some(working_get_schema),
+                None,
+                None,
+                Some(mark_released),
+                std::ptr::null_mut(),
+            )
+        };
+
+        let err = ArrayStreamReader::try_new(stream)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "C Data interface error: input stream does not provide the required get_next callback"
+        );
+    }
+
+    #[test]
     fn test_import_schema_error_reports_producer_message() {
         let err = RecordBatchStreamReader::try_new(failing_stream(Some(producer_last_error)))
             .unwrap_err();
