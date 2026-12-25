@@ -338,9 +338,7 @@ impl ExportedArrayStream {
                 0
             }
             Err(ref err) => {
-                private_data.last_error = Some(
-                    CString::new(err.to_string()).expect("Error string has a null byte in it."),
-                );
+                private_data.last_error = Some(error_message(err));
                 get_error_code(err)
             }
         }
@@ -365,9 +363,7 @@ impl ExportedArrayStream {
                     0
                 } else {
                     let err = &next_batch.unwrap_err();
-                    private_data.last_error = Some(
-                        CString::new(err.to_string()).expect("Error string has a null byte in it."),
-                    );
+                    private_data.last_error = Some(error_message(err));
                     get_error_code(err)
                 }
             }
@@ -386,6 +382,15 @@ fn get_error_code(err: &ArrowError) -> i32 {
         ArrowError::IoError(_, _) => EIO,
         _ => EINVAL,
     }
+}
+
+/// Converts `err` into the C string returned by `get_last_error`.
+///
+/// Error messages may echo raw input, NUL bytes included, and a C string cannot hold
+/// them, so they are escaped as `\0`. These callbacks are called from C and must not panic.
+fn error_message(err: &ArrowError) -> CString {
+    let message = err.to_string().replace('\0', "\\0");
+    CString::new(message).expect("NUL bytes were escaped")
 }
 
 /// A `RecordBatchReader` which imports Arrays from `FFI_ArrowArrayStream`.
@@ -595,8 +600,13 @@ impl Iterator for ArrayStreamReader {
     fn next(&mut self) -> Option<Self::Item> {
         let mut array = FFI_ArrowArray::empty();
 
-        let ret_code =
-            unsafe { self.stream.get_next.unwrap()(&raw mut self.stream, &raw mut array) };
+        let Some(get_next) = self.stream.get_next else {
+            return Some(Err(ArrowError::CDataInterface(
+                "input stream does not provide the required get_next callback".to_string(),
+            )));
+        };
+
+        let ret_code = unsafe { get_next(&raw mut self.stream, &raw mut array) };
 
         if ret_code == 0 {
             // The end of stream has been reached
